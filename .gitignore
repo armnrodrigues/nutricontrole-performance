@@ -1,0 +1,21 @@
+# dados pessoais e de saúde: nunca versionar
+apple_health/
+protocolos/
+*.pdf
+CONTEXTO_DO_PROJETO.md
+qa_*.md
+QA_*.md
+pdf2png.js
+.DS_Store
+qa2_*.md
+cloudflare/.dev.vars
+*.mobileconfig
+qa3_*.md
+prototipo_*.pdf
+qa/
+design/
+anatomia/entrada/
+anatomia/aplicado/
+anatomia/prototipo/
+anatomia/prototipo.html
+anatomia/relatorio.md
