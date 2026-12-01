@@ -8,6 +8,9 @@
   const err = (code, message) => ({ code, message });
 
   const SESSION_MSG = 'Sessão expirada: recarregue a página e entre de novo.';
+  /* fase n · decisão 4 do Antonio (30/11/2026): "Uma aba grava por vez". O app (index.html, NC_ABA) diz qual aba grava; só ela mexe na fila, na base,
+     no vetor, na cópia do aparelho e no servidor. A outra espelha a cópia do aparelho. Sem o NC_ABA (ou sem mecanismo), grava como antes. */
+  const canW = () => { try { return !window.NC_ABA || window.NC_ABA.can(); } catch (e) { return true; } };
   async function call(method, url, body, headers) {
     let r;
     // limite de tempo: rede presa conta como "sem conexão" (envio de foto/vídeo tem prazo maior)
@@ -42,6 +45,13 @@
   try { const o = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '{}'); if (o && typeof o === 'object') OUT = o; } catch (e) {}
   // o que está na fila é a versão mais nova deste aparelho: vale sobre o cache (que pode ter sido descartado)
   Object.entries(OUT).forEach(([p, v]) => { if (v === null) delete S.docs[p]; else S.docs[p] = clone(v); });
+  /* QA 11 · 2ª passada (C2-01, duas abas): a fila fica no aparelho e é a mesma para todas as abas. LASTP = o que esta aba deixou na fila guardada para
+     cada registro. Se outra aba guardou outra alteração do mesmo registro, ela é juntada à desta (antes, a gravação desta aba tirava a da outra da fila
+     guardada e, se a outra aba fechasse antes de enviar, a alteração sumia; e o envio confirmado desta aba tirava da fila a alteração da outra) */
+  const LASTP = {}; Object.keys(OUT).forEach(p => { LASTP[p] = JSON.stringify(OUT[p]); });
+  /* dono de cada registro da fila guardada = a aba que gravou por último (o conteúdo igual não diz de quem é) */
+  const OWN_KEY = 'ncperf_cf_own';
+  const lsGet = k => { try { const o = JSON.parse(localStorage.getItem(k) || '{}'); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; } };
   const queued = () => Object.keys(OUT).length;
   /* QA 7 (P-01, P-02, C-04): base de cada edição na fila = o documento como este aparelho o tinha ANTES de mexer. Com ela, o que outro
      aparelho gravou no mesmo documento é juntado campo a campo (o que este aparelho não mexeu fica com o valor do servidor), em vez de
@@ -51,15 +61,48 @@
   let BASE = {};
   try { const b = JSON.parse(localStorage.getItem(BASE_KEY) || '{}'); if (b && typeof b === 'object') BASE = b; } catch (e) {}
   Object.keys(BASE).forEach(p => { if (!(p in OUT)) delete BASE[p]; });
-  const saveBase = () => {
+  /* QA 11 · 2ª passada (C2-01, duas abas): BVER = versão do servidor de cada base. Ao abrir, a fila guardada pode ser de uma aba que não leu a versão
+     que o cache (gravado por outra aba) já tem; a leitura do servidor só traz o que mudou depois do cache, então a junção é feita ao abrir (fim do arquivo) */
+  const BVER_KEY = 'ncperf_cf_bver'; let BVER = {};
+  try { const o = JSON.parse(localStorage.getItem(BVER_KEY) || '{}'); if (o && typeof o === 'object') BVER = o; } catch (e) {}
+  const saveBase = () => { if (!canW()) return; // fase n (decisão 4)
     try {
       // preserva a base que outra aba guardou para um registro que ainda está na fila do aparelho
       let all = BASE;
-      try { const lb = JSON.parse(localStorage.getItem(BASE_KEY) || '{}'), lo = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '{}'); if (lb && typeof lb === 'object') { all = Object.assign({}, BASE); Object.keys(lb).forEach(k => { if (!(k in BASE) && !(k in OUT) && lo && k in lo) all[k] = lb[k]; }); } } catch (e) {}
+      const foreign = new Set(); // C2-01: registro cuja alteração guardada na fila é de outra aba: vale a base dela, não a desta
+      try { const lb = JSON.parse(localStorage.getItem(BASE_KEY) || '{}'), lo = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '{}'); if (lb && typeof lb === 'object') { all = Object.assign({}, BASE); Object.keys(lb).forEach(k => { if (!(k in BASE) && !(k in OUT) && lo && k in lo) { all[k] = lb[k]; foreign.add(k); } });
+        Object.keys(BASE).forEach(k => { if (lo && k in lo && k in lb && lsGet(OWN_KEY)[k] !== SV.sid) { all[k] = lb[k]; foreign.add(k); } }); } } catch (e) {}
       localStorage.setItem(BASE_KEY, JSON.stringify(all));
+      let bv = {}; try { const lv = JSON.parse(localStorage.getItem(BVER_KEY) || '{}'); Object.keys(all).forEach(k => { if (!foreign.has(k)) { if (typeof BVER[k] === 'number') bv[k] = BVER[k]; } else if (lv && typeof lv[k] === 'number') bv[k] = lv[k]; }); } catch (e) {}
+      localStorage.setItem(BVER_KEY, JSON.stringify(bv)); // C2-01
     } catch (e) {}
   };
   const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+  /* v66 · marca de versão do site: SID = este aparelho; VV = vetor que o servidor tinha na última leitura de cada registro; SENT = envio em voo
+     (número e conteúdo), guardado no aparelho para sobreviver a fechar o app antes da resposta */
+  const SV_KEY = 'ncperf_cf_sv';
+  let SV = { sid: '', n: 0, vv: {}, sent: {}, ack: {} };
+  try { const o = JSON.parse(localStorage.getItem(SV_KEY) || 'null'); if (o && typeof o === 'object') SV = Object.assign(SV, o); } catch (e) {}
+  /* QA 11 · 2ª passada (C2-01): um número por abertura (aba) do app, nunca um por aparelho: duas abas do mesmo navegador dividem o localStorage e,
+     com o mesmo número, o envio que não chegou de uma parecia confirmado pelo envio da outra (a fila era descartada). Cada envio guardado leva o seu (s) */
+  { let r = ''; try { const a = new Uint32Array(2); crypto.getRandomValues(a); r = a[0].toString(36) + a[1].toString(36); } catch (e) { r = Math.random().toString(36).slice(2, 10); } SV.sid = 's' + Date.now().toString(36) + r; }
+  SV.vv = isObj(SV.vv) ? SV.vv : {}; SV.sent = isObj(SV.sent) ? SV.sent : {}; SV.ack = isObj(SV.ack) ? SV.ack : {};
+  /* C2-01: envio guardado antes da v66 (2ª passada), sem o número de quem enviou: não dá para saber de qual aba era; deixa de valer como prova de chegada */
+  Object.keys(SV.sent).forEach(k => { if (!SV.sent[k] || !SV.sent[k].s) delete SV.sent[k]; }); Object.keys(SV.ack).forEach(k => { if (!SV.ack[k] || !SV.ack[k].s) delete SV.ack[k]; });
+  /* a fila de envio tem prioridade sobre o vetor: sem espaço no aparelho, o vetor fica só na memória (e o envio confirmado guarda só um resumo) */
+  const saveSV = () => { if (!canW()) return; if (typeof S !== 'undefined' && S.quota) { try { localStorage.removeItem(SV_KEY); } catch (e) {} return; } let all = SV;
+    /* C2-01: preserva o envio em voo e a confirmação que OUTRA aba guardou para um registro que esta aba não enviou (como persistOut faz com a fila) */
+    try { const o = JSON.parse(localStorage.getItem(SV_KEY) || 'null'); if (o && isObj(o.sent) && isObj(o.ack)) { const own = m => { const r = {}; Object.keys(m).forEach(k => { if (m[k] && m[k].s === SV.sid) r[k] = m[k]; }); return r; };
+      all = Object.assign({}, SV, { sent: own(SV.sent), ack: own(SV.ack) }); // os desta aba valem pela memória; os de outra aba, pelo que está guardado
+      Object.keys(o.sent).forEach(k => { const x = o.sent[k]; if (x && x.s && x.s !== SV.sid && !(k in all.sent) && !SV_DONE.has(k + '|' + x.s + '|' + x.n)) all.sent[k] = x; });
+      Object.keys(o.ack).forEach(k => { const x = o.ack[k]; if (x && x.s && x.s !== SV.sid && (!all.ack[k] || (all.ack[k].n || 0) < (x.n || 0))) all.ack[k] = x; }); } } catch (e) {}
+    try { localStorage.setItem(SV_KEY, JSON.stringify(all)); } catch (e) { try { localStorage.removeItem(SV_KEY); } catch (_) {} } };
+  const SV_DONE = new Set(); // C2-01: envios de outra aba que esta aba já viu chegar (não voltam ao registro guardado)
+  const svHash = t => { let h = 5381; const x = String(t); for (let i = 0; i < x.length; i++) h = ((h << 5) + h + x.charCodeAt(i)) | 0; return x.length + ':' + h; };
+  /* fase n: saveSV() da abertura fica em boot() (só na aba que grava) */
+  /* tira o vetor do documento que chegou do servidor (o app não vê) e devolve o vetor */
+  const takeSV = d => { if (!d || !isObj(d.data) || !isObj(d.data._nc)) return {}; const v = isObj(d.data._nc.sv) ? d.data._nc.sv : {}; const o = Object.assign({}, d.data); delete o._nc; d.data = o; return v; };
+  const svJoin = (a, b) => { const o = Object.assign({}, a || {}); Object.keys(b || {}).forEach(k => { o[k] = Math.max(o[k] || 0, b[k] || 0); }); const old = Date.now() - 30 * 864e5; Object.keys(o).forEach(k => { if (k !== SV.sid && o[k] < old) delete o[k]; }); return o; }; // C2-01: abertura sem envio há 30 dias sai do vetor
   // vazio (null, 0, '', [], {}) e ausente contam como a mesma coisa: o app cria o documento com esses valores-padrão ao gravar
   const nz = v => (v == null || v === 0 || v === '' || (Array.isArray(v) && !v.length) || (isObj(v) && !Object.keys(v).length)) ? null : v;
   const same = (a, b) => JSON.stringify(nz(a)) === JSON.stringify(nz(b));
@@ -151,21 +194,89 @@
     const seen=new Set();const L=[].concat((theirs&&theirs.repLog)||[],(mine&&mine.repLog)||[]).filter(x=>{if(!x||!x.year)return false;const k=JSON.stringify(x);if(seen.has(k))return false;seen.add(k);return true;});
     if(L.length)out.repLog=L.sort((a,b)=>sq(a)-sq(b)||String(a.at||'').localeCompare(String(b.at||''))).slice(-200);return out;}
   const GONE = new Set(); // caminhos que esta aba acabou de enviar: saem do aparelho
-  function persistOut() {
+  /* C2-01: só sai da fila guardada se ela ainda tem o que esta aba deixou (senão é alteração de outra aba, que continua guardada) */
+  const mine = p => lsGet(OWN_KEY)[p] === SV.sid;
+  /* ANC = versões por que a alteração desta aba passou (as gravadas na fila guardada e as de outra aba que ela juntou). Se o servidor já tem uma delas
+     (enviada por esta ou por outra aba, com a resposta perdida ou ainda a caminho), a junção usa essa versão como base: sem ela, o que esta aba tirou
+     depois (e que a outra aba enviou antes) voltava, ou a série mudada ficava duas vezes */
+  const ANC = {};
+  const ancAdd = (p, j, bv, t) => { if (j == null || j === 'null') return; const a = ANC[p] || (ANC[p] = []), v = bv != null ? bv : (BVER[p] || 0), l = a[a.length - 1]; if (l && l.j === j) { l.bv = Math.max(l.bv || 0, v); return; } a.push({ h: svHash(j), j, bv: v, t: t != null ? t : Date.now() }); if (a.length > 8) a.shift(); }; // bv = versão do servidor da base quando a versão entrou
+  /* (sem uso) */ const listsOf = o => { const r = new Map(); const walk = (x, k) => { if (Array.isArray(x)) x.forEach((e, i) => { if (isObj(e) && (e.name || e.protoName)) walk(e, k + '[' + (e.protoName || e.name) + ']'); else { const kk = k + '#' + JSON.stringify(e); r.set(kk, (r.get(kk) || 0) + 1); } }); else if (isObj(x)) Object.keys(x).forEach(c => walk(x[c], k + '.' + c)); }; walk(o, ''); return r; };
+  const contains = (a, b) => { const A = listsOf(a), B = listsOf(b); for (const [k, n] of B) if ((A.get(k) || 0) < n) return false; return true; }; // as listas de a contêm as de b
+  function lineBase(p, sv) {
+    const A = ANC[p]; if (!A || !A.length) return null; let st = {}; try { st = JSON.parse(localStorage.getItem(SV_KEY) || '{}') || {}; } catch (e) {}
+    const ev = [SV.sent[p], SV.ack[p], (st.sent || {})[p], (st.ack || {})[p]].filter(e => e && e.s && (sv[e.s] || 0) >= e.n);
+    let best = -1; const bv = BVER[p] || 0; ev.forEach(e => { const h = e.h || svHash(e.c); for (let i = A.length - 1; i > best; i--) if (A[i].h === h && (A[i].bv || 0) >= bv && (A[i].t || 0) <= e.n) { best = i; break; } }); // versão posterior à base atual e anterior ao envio (a mesma alteração refeita depois não conta: C2-02)
+    let k = -1; if (BASE[p] != null) { const bj = JSON.stringify(BASE[p]); for (let i = A.length - 1; i >= 0; i--) if (A[i].j === bj) { k = i; break; } } // a base atual já é uma versão desta alteração: só vale outra mais nova
+    if (best < 0 || best <= k) return null; const L = JSON.parse(A[best].j); if (BASE[p] != null && same(L, BASE[p])) return null; return L;
+  }
+  const ANC_KEY = 'ncperf_cf_anc'; // as versões por que passou cada alteração guardada (para a aba que a assumir)
+  const setOwn = all => { if (!canW()) return; try { const ow = lsGet(OWN_KEY), o = {}; Object.keys(all).forEach(p => { o[p] = (p in OUT) ? SV.sid : ow[p]; }); localStorage.setItem(OWN_KEY, JSON.stringify(o)); } catch (e) {}
+    try { const an = lsGet(ANC_KEY), o = {}; Object.keys(all).forEach(p => { const x = (p in OUT) ? ANC[p] : an[p]; if (x) o[p] = x; }); localStorage.setItem(ANC_KEY, JSON.stringify(o)); } catch (e) {} };
+  const goneIf = (p, sj, ver) => { if (!canW()) return; const lo = lsGet(OUTBOX_KEY)[p]; const lj = lo === undefined ? null : JSON.stringify(lo); if (lo === undefined || (sj !== undefined && lj === sj) || (mine(p) && lj === LASTP[p])) { GONE.add(p); return; } // o que está guardado é o que chegou ao servidor: sai (seja de que aba for)
+    /* a alteração guardada é de outra aba e veio desta (que acabou de ser enviada): a base dela passa a ser o que o servidor acabou de aceitar */
+    if (sj !== undefined && sj === LASTP[p]) { try { const lb = lsGet(BASE_KEY), lv = lsGet(BVER_KEY); lb[p] = JSON.parse(sj); lv[p] = ver; localStorage.setItem(BASE_KEY, JSON.stringify(lb)); localStorage.setItem(BVER_KEY, JSON.stringify(lv)); } catch (e) {} } };
+  function adopt(path) {
+    const lo = lsGet(OUTBOX_KEY)[path]; if (lo === undefined || lo === null) return false;
+    const j = JSON.stringify(lo); if (mine(path) && (j === LASTP[path] || (OUT[path] !== undefined && j === JSON.stringify(OUT[path])))) { LASTP[path] = j; const lv = lsGet(BVER_KEY)[path]; if (OUT[path] !== undefined && typeof lv === 'number' && lv > (BVER[path] || 0)) { const lb = lsGet(BASE_KEY)[path]; if (lb !== undefined) { BASE[path] = lb; BVER[path] = lv; S.ver[path] = Math.max(S.ver[path] || 0, lv); } } return false; } // mesma alteração: fica a base mais nova
+    const lists = /^days\//.test(path) || (/^workouts\//.test(path) && 'wk'), prev = S.docs[path];
+    if (OUT[path] === null) return false; // esta aba tem uma exclusão pendente: fica
+    /* esta aba mexeu no registro depois da última gravação na fila guardada: junta as duas; senão, a da outra aba (que já contém a desta) vale inteira, com a base dela */
+    if (OUT[path] !== undefined && LASTP[path] != null && JSON.stringify(OUT[path]) !== LASTP[path]) { const m = merge3(JSON.parse(LASTP[path]), OUT[path], lo, 2, lists); if (path === 'settings/main') fixSettings(m, OUT[path], lo); OUT[path] = m; noteTxt(); }
+    else if (OUT[path] !== undefined) { OUT[path] = clone(lo); const lb = lsGet(BASE_KEY)[path], lv = lsGet(BVER_KEY)[path]; if (lb !== undefined) { BASE[path] = lb; if (typeof lv === 'number') { BVER[path] = lv; S.ver[path] = Math.max(S.ver[path] || 0, lv); } else delete BVER[path]; } }
+    else { /* esta aba não tinha nada na fila: a alteração da outra aba entra sobre o que esta aba conhece do servidor (a base de cada uma pode ser outra) */
+      const lb = lsGet(BASE_KEY)[path], lv = lsGet(BVER_KEY)[path], myv = S.ver[path] || 0;
+      if (lb !== undefined && typeof lv === 'number' && lv > myv) { OUT[path] = clone(lo); BASE[path] = lb; BVER[path] = lv; S.ver[path] = Math.max(S.ver[path] || 0, lv); } // a outra aba conhece versão mais nova
+      else { const x = merge3(lb === undefined ? prev : lb, lo, prev, 2, lists); if (path === 'settings/main' && isObj(x)) fixSettings(x, lo, prev); noteTxt(); OUT[path] = clone(x); BASE[path] = prev === undefined ? null : clone(prev); BVER[path] = myv; }
+    }
+    if (!(path in VIEW)) VIEW[path] = prev === undefined ? null : clone(prev); // a próxima gravação do app é juntada com esta versão
+    { const sa = lsGet(ANC_KEY)[path]; if (Array.isArray(sa)) sa.forEach(x => { if (x && x.j) ancAdd(path, x.j, x.bv, x.t); }); } ancAdd(path, j); S.docs[path] = clone(OUT[path]); LASTP[path] = j; MERGED.add(path); return true; // a base vai para o aparelho junto com a fila (persistOut)
+  }
+  /* C2-01: antes de ler o servidor e antes de enviar, a fila desta aba é conferida com a guardada: se outra aba juntou a alteração desta (e talvez já
+     enviou e tirou da fila), esta aba não reenvia a versão velha dela (que faria voltar o que a outra mudou depois, ou repetir uma série) */
+  function refreshOut(p) {
+    if (S.quota || OUT[p] === undefined || OUT[p] === null) return false;
+    const lo = lsGet(OUTBOX_KEY)[p];
+    if (lo !== undefined && mine(p) && JSON.stringify(lo) === LASTP[p]) { const lv = lsGet(BVER_KEY)[p]; if (typeof lv === 'number' && lv > (BVER[p] || 0)) { const lb = lsGet(BASE_KEY)[p]; if (lb !== undefined) { BASE[p] = lb; BVER[p] = lv; S.ver[p] = Math.max(S.ver[p] || 0, lv); } } return false; } // outra aba enviou esta alteração: base nova
+    if (lo === undefined && LASTP[p] === JSON.stringify(OUT[p])) { delete OUT[p]; delete BASE[p]; delete LASTP[p]; delete ANC[p]; return true; } // outra aba enviou a alteração desta
+    return adopt(p);
+  }
+  function persistOut() { if (!canW()) return; // fase n (decisão 4)
+    { let ad = false; Object.keys(OUT).forEach(p => { if (OUT[p] !== null && !GONE.has(p) && refreshOut(p)) ad = true; }); if (ad) setTimeout(emit, 0); } // C2-01: alteração de outra aba no mesmo registro (ou já enviada por ela)
+    GONE.forEach(p => { delete LASTP[p]; }); Object.keys(ANC).forEach(p => { if (!(p in OUT)) delete ANC[p]; }); Object.keys(OUT).forEach(p => { LASTP[p] = JSON.stringify(OUT[p]); ancAdd(p, LASTP[p]); });
     // preserva o que outra aba deixou na fila do aparelho e esta aba não conhece
     let all = OUT;
     try { const ls = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '{}'); if (ls && typeof ls === 'object') { all = Object.assign({}, OUT); Object.keys(ls).forEach(k => { if (!(k in OUT) && !GONE.has(k)) all[k] = ls[k]; }); } } catch (e) {}
     GONE.clear();
     const txt = JSON.stringify(all);
-    try { localStorage.setItem(OUTBOX_KEY, txt); S.quota = false; return; } catch (e) { console.warn('fila de envio não coube no aparelho; descartando o cache local', e); }
-    try { S.noCache = true; localStorage.removeItem(CACHE_KEY); localStorage.setItem(OUTBOX_KEY, txt); S.quota = false; }
+    try { localStorage.setItem(OUTBOX_KEY, txt); S.quota = false; setOwn(all); saveBase(); return; } catch (e) { console.warn('fila de envio não coube no aparelho; descartando o cache local', e); }
+    try { S.noCache = true; localStorage.removeItem(CACHE_KEY); localStorage.setItem(OUTBOX_KEY, txt); S.quota = false; setOwn(all); saveBase(); }
     catch (e) { S.quota = true; console.warn('fila de envio sem espaço no aparelho', e); }
   }
   let saveT = null;
+  /* QA 11 · 2ª passada (C2-03): o envio confirmado só sai da fila com o cache do aparelho já gravado (fechar o app nos 800 ms seguintes e reabrir sem
+     rede abria o cache de antes do envio: número do relatório repetido, treino sem as últimas séries) */
+  function saveCacheNow() {
+    if (S.noCache || !canW()) return; clearTimeout(saveT);
+    try { localStorage.setItem(CACHE_KEY, cacheTxt()); }
+    catch (e) { console.warn('cache local cheio; a fila de envio tem prioridade', e); S.noCache = true; try { localStorage.removeItem(CACHE_KEY); } catch (_) {} }
+  }
+  /* C2-03 com duas abas: o cache do aparelho é um só; uma aba que ainda não leu o servidor gravava por cima o cache mais novo da outra. Agora, registro a
+     registro, fica a versão mais nova do servidor entre a desta aba e a guardada (o que está na fila desta aba vale pela memória) */
+  /* C2-03: a fila também sai na leitura (o envio chegou e a resposta se perdeu; ou outra aba o viu chegar): o cache leva antes a versão do servidor */
+  function cacheWith(p, data, ver) { if (S.noCache || !canW()) return; const k = S.docs[p], kv = S.ver[p], had = p in S.docs; if (data == null) delete S.docs[p]; else S.docs[p] = data; S.ver[p] = ver;
+    try { saveCacheNow(); } finally { if (had) S.docs[p] = k; else delete S.docs[p]; S.ver[p] = kv; } }
+  function cacheTxt() {
+    let docs = S.docs, ver = S.ver, since = S.since;
+    try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); if (c && isObj(c.docs) && isObj(c.ver)) { docs = Object.assign({}, S.docs); ver = Object.assign({}, S.ver);
+      Object.keys(c.ver).forEach(p => { if ((c.ver[p] || 0) > (ver[p] || 0) && !(p in OUT)) { if (p in c.docs) docs[p] = c.docs[p]; else delete docs[p]; ver[p] = c.ver[p]; } });
+      since = Math.max(S.since || 0, c.since || 0); } } catch (e) {}
+    return JSON.stringify({ docs, since, ver });
+  }
   function saveCache() {
-    if (S.noCache) return;
+    if (S.noCache || !canW()) return;
     clearTimeout(saveT); saveT = setTimeout(() => {
-      try { localStorage.setItem(CACHE_KEY, JSON.stringify({ docs: S.docs, since: S.since, ver: S.ver })); }
+      if (!canW()) return; try { localStorage.setItem(CACHE_KEY, cacheTxt()); }
       catch (e) { console.warn('cache local cheio; a fila de envio tem prioridade', e); S.noCache = true; try { localStorage.removeItem(CACHE_KEY); } catch (_) {} persistOut(); }
     }, 800);
   }
@@ -173,6 +284,7 @@
   function emit() {
     S.listeners.forEach(fn => { try { fn(); } catch (e) { console.warn(e); } });
     Object.keys(VIEW).forEach(p => { if (!BUSY[p]) delete VIEW[p]; }); // sem gravação em curso, o app aceitou a versão juntada
+    Object.keys(S.docs).forEach(p => { if (!BUSY[p]) APPV[p] = S.docs[p]; }); Object.keys(APPV).forEach(p => { if (!BUSY[p] && !(p in S.docs)) delete APPV[p]; }); // fase n
   }
 
   const MERGED = new Set();
@@ -180,20 +292,39 @@
      houve junção, a gravação seguinte do app ainda vem SEM os campos do outro aparelho e os apagaria. VIEW guarda o documento como o app o
      conhecia; a gravação seguinte é rebaseada sobre o documento juntado (só o que o app mudou desde VIEW entra por cima). */
   const VIEW = {}, BUSY = {};
+  const APPV = {}; // fase n (decisão 4): a versão de cada registro que o app desta aba tem (gravou ou recebeu)
   async function pull() {
+    { let rf = false; Object.keys(OUT).forEach(p => { if (refreshOut(p)) rf = true; });
+      /* fase n (decisão 4): o que outra aba deixou na fila do aparelho e esta (a que grava) não tem na memória entra agora (troca de vez apertada) */
+      if (canW()) { const lo = lsGet(OUTBOX_KEY); Object.keys(lo).forEach(p => { if (p in OUT) return; if (lo[p] === null) { OUT[p] = null; rf = true; } else if (adopt(p)) rf = true; }); } if (rf) { saveBase(); setTimeout(emit, 0); } } // C2-01 (duas abas)
     const j = await call('GET', '/docs?since=' + S.since);
     if (!j || !Array.isArray(j.docs)) throw err('bad_response', 'Resposta inesperada do servidor');
     let changed = false;
     for (const d of j.docs) {
+      const sv = takeSV(d);
+      if (refreshOut(d.path)) saveBase(); // C2-01 (duas abas): a fila e a base podem ter mudado em outra aba durante a leitura
       if ((S.ver[d.path] || 0) > d.updated) continue; // já temos versão mais nova (gravada daqui)
+      SV.vv[d.path] = sv;
+      { const ps = SV.sent[d.path], pa = SV.ack[d.path], my = r => (r && r.s && sv[r.s]) || 0; // C2-01: o número de quem enviou (esta ou outra aba)
+        /* fase n (decisão 4): o envio em voo da aba que gravava antes chegou: vale como base (ou, igual à fila, a fila sai), como o envio desta aba */
+        { const fs = SV.fs && SV.fs[d.path]; if (fs && my(fs) > fs.n) { delete SV.fs[d.path]; saveSV(); } /* a mesma aba enviou outra depois (e essa chegou): esta não vale mais como prova */ else if (fs && my(fs) === fs.n) { delete SV.fs[d.path]; if (OUT[d.path] !== undefined && OUT[d.path] !== null) { if (same(OUT[d.path], JSON.parse(fs.c))) { cacheWith(d.path, d.data, d.updated); const oj = JSON.stringify(OUT[d.path]); delete OUT[d.path]; delete BASE[d.path]; goneIf(d.path, oj); persistOut(); saveBase(); } else { BASE[d.path] = JSON.parse(fs.c); BVER[d.path] = d.updated; saveBase(); } } saveSV(); } }
+        /* v66: o envio pendente chegou ao servidor (a resposta é que se perdeu): a base passa a ser o que foi enviado */
+        if (ps && my(ps) >= ps.n) { SV_DONE.add(d.path + '|' + ps.s + '|' + ps.n); delete SV.sent[d.path]; if (OUT[d.path] !== undefined && OUT[d.path] !== null) { if (same(OUT[d.path], JSON.parse(ps.c))) { cacheWith(d.path, d.data, d.updated); const oj = JSON.stringify(OUT[d.path]); delete OUT[d.path]; delete BASE[d.path]; goneIf(d.path, oj); persistOut(); saveBase(); } else { BASE[d.path] = JSON.parse(ps.c); BVER[d.path] = d.updated; saveBase(); } } saveSV(); }
+        /* o app reabriu e regravou o que já tinha sido enviado e confirmado (cache antigo): o servidor já contém esse envio; nada a juntar */
+        /* C2-02: só quando a versão que este aparelho conhece é anterior a esse envio (cache antigo); se ele já leu uma versão posterior (o outro desfez e
+           este refez a mesma mudança), a fila é uma alteração nova e é juntada */
+        else if (pa && my(pa) >= pa.n && pa.u != null && (S.ver[d.path] || 0) < pa.u && OUT[d.path] !== undefined && OUT[d.path] !== null && pa.h === svHash(JSON.stringify(OUT[d.path]))) { cacheWith(d.path, d.data, d.updated); const oj = JSON.stringify(OUT[d.path]); delete OUT[d.path]; delete BASE[d.path]; goneIf(d.path, oj); persistOut(); saveBase(); } }
       if (OUT[d.path] !== undefined) {                // edição local ainda não enviada: junta com o que o servidor tem de novo
+        if (typeof BVER[d.path] === 'number' && d.updated < BVER[d.path]) { S.ver[d.path] = BVER[d.path]; continue; } // C2-01: leitura mais velha que a base (outra aba já enviou depois): a nova vem na próxima
         S.ver[d.path] = d.updated;                    // versão do servidor que este aparelho leu: vai como "base" no envio (C2-02)
         // v65 · QA 10 C-10: sem base guardada (aparelho sem espaço), junta com base vazia: nada do servidor se perde
+        if (OUT[d.path] !== null && d.data != null && same(d.data, BASE[d.path]) && BVER[d.path] !== d.updated) { BVER[d.path] = d.updated; saveBase(); } // C2-01: a base é esta versão
+        if (OUT[d.path] !== null && d.data != null) { const lb = lineBase(d.path, sv); if (lb) { BASE[d.path] = lb; saveBase(); } } // C2-01 (duas abas): o servidor já tem uma versão desta alteração
         if (OUT[d.path] !== null && d.data != null && !same(d.data, BASE[d.path])) {
           const m = merge3(BASE[d.path], OUT[d.path], d.data, 2, /^days\//.test(d.path) || (/^workouts\//.test(d.path) && 'wk'));
           if (d.path === 'settings/main') fixSettings(m, OUT[d.path], d.data); // C2-09
           if (!(d.path in VIEW)) VIEW[d.path] = clone(OUT[d.path]);
-          OUT[d.path] = m; S.docs[d.path] = clone(m); BASE[d.path] = clone(d.data); persistOut(); saveBase(); changed = true; MERGED.add(d.path);
+          OUT[d.path] = m; S.docs[d.path] = clone(m); BASE[d.path] = clone(d.data); BVER[d.path] = d.updated; persistOut(); saveBase(); changed = true; MERGED.add(d.path);
           { const nt = noteTxt(); if (nt) setTimeout(() => { try { if (typeof toast === 'function') toast(nt, 9000); } catch (_) {} }, 0); }
         }
         continue;
@@ -204,30 +335,37 @@
       changed = true;
       if (d.updated > S.since) S.since = d.updated;
     }
-    if (changed) saveCache();
+    saveSV();
+    if (changed) saveCacheNow(); // C2-03: na hora, não 800 ms depois
     return changed;
   }
 
   /* QA 7, 2ª passada (C2-02): o envio leva a versão do servidor que este aparelho leu ("base"). Se outro aparelho gravou entre a leitura
-     e o envio, o servidor recusa (409 "conflict") sem gravar; o aparelho lê de novo, junta e reenvia. Depois de duas recusas seguidas do
-     mesmo registro o envio vai sem "base" (como antes), para a fila nunca ficar presa. */
+     e o envio, o servidor recusa (409 "conflict") sem gravar; o aparelho lê de novo, junta e reenvia. Versão 66: o envio vai sempre com a
+     "base" (o envio sem base depois de duas recusas gravava por cima do outro aparelho); cada volta junta com o mais novo, então a fila anda. */
   const CONFL = {};
   async function flushOutbox() {
     let conflict = false;
-    for (const path of Object.keys(OUT)) {
+    for (const path of Object.keys(OUT)) { if (!canW()) break; // fase n (decisão 4): perdeu a vez; a fila fica no aparelho para a aba que grava
+      if (refreshOut(path)) { saveBase(); setTimeout(emit, 0); } // C2-01 (duas abas)
       const v = OUT[path]; if (v === undefined) continue;
       const sent = JSON.stringify(v);
+      let svec = null;
       try {
+        let body = sent;
+        if (v !== null) { SV.n = Math.max((SV.n || 0) + 1, Date.now()); svec = svJoin(SV.vv[path], { [SV.sid]: SV.n }); body = JSON.stringify(Object.assign(JSON.parse(sent), { _nc: { sv: svec } })); SV.sent[path] = { s: SV.sid, n: SV.n, c: sent }; saveSV(); }
+        /* v66: sempre com a base (o envio sem base podia gravar por cima do outro aparelho); a recusa 409 faz ler, juntar e reenviar */
         const j = v === null ? await call('DELETE', '/docs?path=' + encodeURIComponent(path))
-          : await call('PUT', '/docs?path=' + encodeURIComponent(path) + ((CONFL[path] || 0) < 2 ? '&base=' + (S.ver[path] || 0) : ''), sent, { 'Content-Type': 'application/json' });
-        S.ver[path] = j.updated; delete CONFL[path];
-        if (JSON.stringify(OUT[path]) === sent) { delete OUT[path]; delete BASE[path]; GONE.add(path); persistOut(); saveBase(); }
-        else if (OUT[path] !== undefined && v !== null) { BASE[path] = JSON.parse(sent); saveBase(); } // editado de novo durante o envio: a base passa a ser o que o servidor acabou de aceitar
+          : await call('PUT', '/docs?path=' + encodeURIComponent(path) + '&base=' + (S.ver[path] || 0), body, { 'Content-Type': 'application/json' });
+        if (!canW()) break; // fase n: perdeu a vez durante o envio: a resposta vale como perdida (a aba que assumiu acha o envio pelo vetor)
+        S.ver[path] = j.updated; delete CONFL[path]; if (svec) { SV.vv[path] = svec; SV.ack[path] = { s: SV.sid, n: svec[SV.sid], h: svHash(sent), u: j.updated }; { const ks = Object.keys(SV.ack); if (ks.length > 60) ks.sort((x, y) => SV.ack[x].n - SV.ack[y].n).slice(0, ks.length - 60).forEach(k => delete SV.ack[k]); } delete SV.sent[path]; saveSV(); }
+        if (JSON.stringify(OUT[path]) === sent) { delete OUT[path]; delete BASE[path]; goneIf(path, sent, j.updated); saveCacheNow(); persistOut(); saveBase(); }
+        else if (OUT[path] !== undefined && v !== null) { BASE[path] = JSON.parse(sent); BVER[path] = j.updated; saveBase(); } // editado de novo durante o envio: a base passa a ser o que o servidor acabou de aceitar
       } catch (e) {
-        if (e.code === 'conflict') { CONFL[path] = (CONFL[path] || 0) + 1; conflict = true; continue; }
+        if (e.code === 'conflict') { CONFL[path] = (CONFL[path] || 0) + 1; conflict = true; S.since = Math.min(S.since, S.ver[path] || 0); continue; } // C2-01 (duas abas)
         if (e.code !== 'invalid_argument') throw e;
         // o servidor recusou este registro (caminho inválido ou grande demais): sai da fila, mas o usuário é avisado
-        if (JSON.stringify(OUT[path]) === sent) { delete OUT[path]; delete BASE[path]; GONE.add(path); persistOut(); saveBase(); }
+        if (JSON.stringify(OUT[path]) === sent) { delete OUT[path]; delete BASE[path]; goneIf(path, sent); persistOut(); saveBase(); }
         console.warn('registro recusado pelo servidor', path, e);
         // v60 · M-06 (regra R-07): o aviso diz o registro como o app mostra ("o Treino E de 25/11"), nunca o caminho do banco
         try { if (typeof toast === 'function') toast('O site não aceitou gravar ' + (typeof window.recLabel === 'function' ? window.recLabel(path) : 'um registro') + (/grande demais/i.test(String(e.message || '')) ? ' (ficou grande demais)' : '') + '. O que está na tela não foi para o site: exporte um backup em Dados › Backup e recuperação.', 7000); } catch (_) {}
@@ -241,11 +379,12 @@
   function sync() {
     if (syncing) return syncing;
     syncing = (async () => {
+      if (!canW()) { mirror(); paint(); return; } // fase n (decisão 4): aba só de leitura espelha a cópia do aparelho
       let pulled = false, changed = false, bad = null;
       // QA 7 (P-02): sempre LÊ o servidor antes de enviar. O que outro aparelho gravou entra na junção e não é apagado pelo envio;
       // se a leitura falhar, nada é enviado nesta volta (a fila continua guardada no aparelho).
       try { changed = await pull(); pulled = true; } catch (e) { bad = e; console.warn('sync', e); }
-      if (pulled) { S.synced = true; try { for (let i = 0; i < 3 && await flushOutbox(); i++) { if (await pull()) changed = true; } } catch (e) { bad = e; } }
+      if (pulled && canW()) { S.synced = true; try { for (let i = 0; i < 3 && await flushOutbox(); i++) { if (await pull()) changed = true; } } catch (e) { bad = e; } }
       S.srvErr = bad ? (bad.code || 'erro') : '';
       if (pulled) { const was = S.stale; S.stale = false; if (changed || !S.ready || was) { S.ready = true; emit(); } }
       else if (!S.ready && Object.keys(S.docs).length) { S.ready = true; S.stale = true; emit(); } // servidor fora: abre a cópia do aparelho, avisando
@@ -257,6 +396,9 @@
   function schedule() { started = true; clearInterval(S.timer); S.timer = setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 12000); }
   document.addEventListener('visibilitychange', () => { if (started && document.visibilityState === 'visible') sync(); });
   window.addEventListener('online', () => { if (started) sync(); });
+  window.addEventListener('pagehide', () => { try { saveCacheNow(); } catch (e) {} }); // C2-03
+  /* fase n (decisão 4): aba só de leitura acompanha a cópia do aparelho que a aba que grava atualiza */
+  window.addEventListener('storage', e => { try { if (started && (e.key === CACHE_KEY || e.key === OUTBOX_KEY || e.key === null) && !canW()) mirror(); } catch (_) {} });
   window.addEventListener('focus', () => { if (started) sync(); });
 
   /* Aviso na barra de sincronização do app (#syncBar). Só fala quando há problema; some sozinho quando normaliza. */
@@ -283,9 +425,14 @@
       else if (a) a.remove();
     } catch (e) {}
   }
-  const NCS = { ver: 'shim 2026-11-30', fnVer: '', problem: () => !!message(), paint, localMsg: '', stage: (p, d) => { try { stage(p, clone(d)); } catch (e) { console.warn('fila', e); } },
+  /* fase n · decisão 5: o número do relatório é reservado no servidor (registro repnum/AAAA-NNN criado só se ainda não existe: "base=0");
+     'taken' = outro aparelho já levou esse número; qualquer outra falha = sem confirmação (o relatório sai provisório) */
+  async function claimNum(y, n, info) { if (!canW()) return 'ro'; const path = 'repnum/' + y + '-' + String(n).padStart(3, '0');
+    try { await call('PUT', '/docs?path=' + encodeURIComponent(path) + '&base=0', JSON.stringify(Object.assign({ n, year: y, at: new Date().toISOString() }, info || {})), { 'Content-Type': 'application/json' }); return 'ok'; }
+    catch (e) { return e && e.code === 'conflict' ? 'taken' : ((e && e.code) || 'erro'); } }
+  const NCS = { ver: 'shim 2026-11-30 v66b', claimNum, fnVer: '', problem: () => !!message(), paint, localMsg: '', stage: (p, d) => { try { stage(p, clone(d)); } catch (e) { console.warn('fila', e); } },
     // v58: versões anteriores guardadas pelo site (30 dias) para "Recuperar treino" em Ajustes
-    hist: async col => { const j = await call('GET', '/hist?col=' + encodeURIComponent(col)); return (j && Array.isArray(j.versions)) ? j.versions : []; }, state: () => ({ ready: S.ready, synced: S.synced, stale: S.stale, authErr: S.authErr, srvErr: S.srvErr, quota: S.quota, queued: queued(), docs: Object.keys(S.docs).length, hadCache: HAD_CACHE }) };
+    hist: async col => { const j = await call('GET', '/hist?col=' + encodeURIComponent(col)); return (j && Array.isArray(j.versions)) ? j.versions.map(x => { if (x && isObj(x.data) && x.data._nc) { const o = Object.assign({}, x.data); delete o._nc; return Object.assign({}, x, { data: o }); } return x; }) : []; }, state: () => ({ ready: S.ready, synced: S.synced, stale: S.stale, authErr: S.authErr, srvErr: S.srvErr, quota: S.quota, queued: queued(), docs: Object.keys(S.docs).length, hadCache: HAD_CACHE }) };
   Object.defineProperty(NCS, 'aiTimeout', { get: () => AI_TIMEOUT, set: v => { AI_TIMEOUT = Math.max(50, Number(v) || 180000); } });
   window.ncSync = NCS;
   window.addEventListener('DOMContentLoaded', () => paint());
@@ -314,10 +461,12 @@
 
   /* 3ª passada QA 10: a parte síncrona da gravação (junção com o que o app ainda não viu, base, fila no aparelho). O app chama também quando já há
      uma gravação do mesmo registro em curso, para a alteração não ficar só na memória */
-  function stage(path, data) {
+  function stage(path, data) { if (!canW()) return; // fase n (decisão 4): aba só de leitura não põe nada na fila
+    refreshOut(path); if (OUT[path] === undefined) { delete ANC[path]; adopt(path); } // C2-01: alteração de outra aba no mesmo registro que esta aba ainda não conhece (entra pela junção com VIEW, abaixo)
+    APPV[path] = clone(data); // fase n
     if (path in VIEW) { const raw = clone(data); if (S.docs[path] !== undefined) data = merge3(VIEW[path], data, S.docs[path], 2, /^days\//.test(path) || (/^workouts\//.test(path) && 'wk')); if (path === 'settings/main') fixSettings(data, raw, S.docs[path]); VIEW[path] = raw; if (!same(data, raw)) MERGED.add(path); // só avisa o app se a junção mudou algo
       { const nt = noteTxt(); if (nt) setTimeout(() => { try { if (typeof toast === 'function') toast(nt, 9000); } catch (_) {} }, 0); } } // C2-11 (aviso na hora) e C2-09
-    if (OUT[path] === undefined) { BASE[path] = S.docs[path] === undefined ? null : clone(S.docs[path]); saveBase(); }
+    if (OUT[path] === undefined) { BASE[path] = S.docs[path] === undefined ? null : clone(S.docs[path]); BVER[path] = S.ver[path] || 0; saveBase(); }
     S.docs[path] = clone(data);
     OUT[path] = clone(data); persistOut(); saveCache();
   }
@@ -334,7 +483,7 @@
         if (MERGED.delete(path)) setTimeout(emit, 0); // o documento foi juntado com o do servidor: o app recebe a versão juntada assim que esta gravação termina
         paint();
       },
-      async delete() {
+      async delete() { if (!canW()) return;
         delete S.docs[path]; delete BASE[path]; delete VIEW[path]; saveBase();
         OUT[path] = null; persistOut(); saveCache();
         await sync();
@@ -413,7 +562,43 @@
 
   /* ---------------- entrada ---------------- */
   let online = null;
+  /* fase n (decisão 4): espelho (aba só de leitura) = a cópia do aparelho com a fila por cima, como a aba que grava a vê */
+  let MC = null, MO = null;
+  function mirror() {
+    let c = '', o = ''; try { c = localStorage.getItem(CACHE_KEY) || ''; o = localStorage.getItem(OUTBOX_KEY) || ''; } catch (e) { return false; }
+    if (c === MC && o === MO && S.ready) return false; MC = c; MO = o;
+    try { const cc = JSON.parse(c || 'null'), ob = JSON.parse(o || '{}'); const docs = (cc && isObj(cc.docs)) ? cc.docs : {};
+      if (isObj(ob)) Object.keys(ob).forEach(p => { if (ob[p] === null) delete docs[p]; else docs[p] = ob[p]; });
+      S.docs = docs; S.ver = (cc && isObj(cc.ver)) ? cc.ver : {}; S.since = (cc && cc.since) || 0; } catch (e) { return false; }
+    S.ready = true; S.stale = false; S.srvErr = ''; emit(); return true;
+  }
+  /* perdeu a vez: o que está na memória desta aba sai (a fila, a base e o vetor ficam no aparelho, para a aba que grava) */
+  function dropAll() { clearTimeout(saveT); OUT = {}; BASE = {}; BVER = {}; [LASTP, ANC, VIEW, CONFL].forEach(o => Object.keys(o).forEach(k => { delete o[k]; })); MERGED.clear(); GONE.clear(); MC = MO = null; booted = false; }
+  /* assumiu: lê de novo do aparelho a cópia, a fila (com a de quem gravava antes), a base e o vetor, como ao abrir, e envia */
+  function reloadAll() {
+    dropAll(); S.docs = {}; S.ver = {}; S.since = 0;
+    try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); if (c && c.docs) { S.docs = c.docs; S.since = c.since || 0; S.ver = c.ver || {}; } } catch (e) {}
+    try { const o = JSON.parse(localStorage.getItem(OUTBOX_KEY) || '{}'); if (o && typeof o === 'object') OUT = o; } catch (e) {}
+    Object.entries(OUT).forEach(([p, v]) => { if (v === null) delete S.docs[p]; else S.docs[p] = clone(v); });
+    Object.keys(OUT).forEach(p => { LASTP[p] = JSON.stringify(OUT[p]); });
+    try { const b = JSON.parse(localStorage.getItem(BASE_KEY) || '{}'); if (b && typeof b === 'object') BASE = b; } catch (e) {}
+    Object.keys(BASE).forEach(p => { if (!(p in OUT)) delete BASE[p]; });
+    try { const o = JSON.parse(localStorage.getItem(BVER_KEY) || '{}'); if (o && typeof o === 'object') BVER = o; } catch (e) {}
+    const sid = SV.sid, n = SV.n || 0; try { const o = JSON.parse(localStorage.getItem(SV_KEY) || 'null'); if (o && typeof o === 'object') SV = Object.assign({ sid: '', n: 0, vv: {}, sent: {}, ack: {} }, o); } catch (e) {}
+    SV.sid = sid; SV.n = Math.max(n, SV.n || 0); SV.vv = isObj(SV.vv) ? SV.vv : {}; SV.sent = isObj(SV.sent) ? SV.sent : {}; SV.ack = isObj(SV.ack) ? SV.ack : {};
+    Object.keys(SV.sent).forEach(k => { if (!SV.sent[k] || !SV.sent[k].s) delete SV.sent[k]; }); Object.keys(SV.ack).forEach(k => { if (!SV.ack[k] || !SV.ack[k].s) delete SV.ack[k]; });
+    /* envio em voo da aba que gravava antes (fs): fica guardado à parte, para o envio desta aba no mesmo registro não apagar a prova de que ele chegou */
+    /* (envio que o servidor já mostrou ter chegado, na última leitura guardada, não vale mais como prova: a base andou depois dele) */
+    SV.fs = isObj(SV.fs) ? SV.fs : {}; Object.keys(SV.sent).forEach(k => { const x = SV.sent[k]; if (x && x.s !== SV.sid) { if (((SV.vv[k] || {})[x.s] || 0) < x.n) SV.fs[k] = x; delete SV.sent[k]; } });
+    Object.keys(SV.fs).forEach(k => { const x = SV.fs[k]; if (!x || ((SV.vv[k] || {})[x.s] || 0) >= x.n) delete SV.fs[k]; });
+  }
+  let booted = false, roleSub = false;
+  /* o que a abertura grava no aparelho (fila juntada com a cópia, dono da fila, base, vetor) só é gravado pela aba que grava */
+  function boot() { if (booted || !canW()) return; booted = true; try { openMerge(); } catch (e) { console.warn('fila ao abrir', e); } saveSV(); }
+  NCS.role = w => { try { if (w) { reloadAll(); boot(); Object.keys(BUSY).forEach(p => { if (BUSY[p] > 0) { MERGED.add(p); if (p in APPV && !same(APPV[p], S.docs[p])) VIEW[p] = clone(APPV[p]); } }); emit(); if (started) sync(); } /* gravação do app em curso: recebe a versão do aparelho assim que terminar */ else { dropAll(); mirror(); } paint(); } catch (e) { console.warn('aba', e); } };
   function check() {
+    if (!roleSub && window.NC_ABA && typeof window.NC_ABA.on === 'function') { roleSub = true; window.NC_ABA.on(NCS.role); }
+    boot();
     if (!online) online = (async () => {
       try { const pj = await call('GET', '/ping'); if (pj && pj.ver) NCS.fnVer = String(pj.ver); }
       catch (e) {
@@ -441,6 +626,15 @@
     } catch (e) {}
   });
 
+  /* C2-01 (duas abas), ao abrir: a alteração guardada na fila é juntada com a versão do servidor que o cache tem e que a base dela não tinha */
+  function openMerge() { /* fase n: chamado por boot() */
+  { const an = lsGet(ANC_KEY); Object.keys(OUT).forEach(p => { if (Array.isArray(an[p])) an[p].forEach(x => { if (x && x.j) ancAdd(p, x.j, x.bv, x.t); }); if (LASTP[p]) ancAdd(p, LASTP[p]); }); } // versões da alteração guardada (de quem a deixou)
+  try { const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); const cv = (c && isObj(c.ver)) ? c.ver : {}, cd = (c && isObj(c.docs)) ? c.docs : {}; let mx = false;
+    Object.keys(OUT).forEach(p => { if (OUT[p] === null || typeof BVER[p] !== 'number') return; // fila de antes desta versão: fica como era
+      if ((cv[p] || 0) > BVER[p] && cd[p] != null) { const sd = cd[p]; if (!same(sd, BASE[p])) { const m = merge3(BASE[p], OUT[p], sd, 2, /^days\//.test(p) || (/^workouts\//.test(p) && 'wk')); if (p === 'settings/main') fixSettings(m, OUT[p], sd); OUT[p] = m; S.docs[p] = clone(m); noteTxt(); mx = true; } BASE[p] = clone(sd); BVER[p] = cv[p]; }
+      S.ver[p] = Math.max(S.ver[p] || 0, BVER[p]); });
+    if (mx) persistOut(); else setOwn(lsGet(OUTBOX_KEY)); saveBase(); } catch (e) { console.warn('fila ao abrir', e); } // esta aba assume a fila que carregou
+  }
   const NS = { db, sample, assets, user };
   window.claude = Object.freeze({ use: async name => (NS[name] && await check()) ? NS[name] : null });
 })();
